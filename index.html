@@ -764,7 +764,7 @@ body.driver main{display:flex;flex-direction:column}
 body.driver .col.left{display:none}
 body.driver .mapwrap{height:42vh;flex:none}
 body.driver .col.right{border:0;flex:1}
-body.driver .mapbtns,body.driver .stats,body.driver #b-fit,body.driver #b-exp,body.driver #b-imp,body.driver #b-key,body.driver #b-cloud,body.driver #b-demo,body.driver #b-lead{display:none}
+body.driver .mapbtns,body.driver .stats,body.driver #b-fit,body.driver #b-exp,body.driver #b-xlsx,body.driver #b-imp,body.driver #b-key,body.driver #b-cloud,body.driver #b-demo,body.driver #b-lead{display:none}
 .sbtns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .sbtns .btn{padding:14px 8px;font-size:15px;font-weight:600}
 .sbtns .btn.cur{outline:3px solid var(--navy)}
@@ -778,6 +778,7 @@ body.driver .mapbtns,body.driver .stats,body.driver #b-fit,body.driver #b-exp,bo
   <div class="stats" id="stats"></div>
   <button class="hbtn" id="b-lead">Einsatzleiter-Ansicht</button>
   <button class="hbtn" id="b-fit">Alles zeigen</button>
+  <button class="hbtn" id="b-xlsx" title="Excel-Backup aller Einsätze">📊 Excel</button>
   <button class="hbtn" id="b-exp">Export</button>
   <button class="hbtn" id="b-imp">Import</button>
   <button class="hbtn" id="b-cloud">☁ Cloud</button>
@@ -1099,6 +1100,7 @@ function depotHints(i,left){
 function assign(iid,vid){
   const i=inc(iid),v=veh(vid);if(!i||!v)return;
   v.status='einsatz';v.target=iid;v.arrived=false;v.route=null;v.routeFrom=null;if(!i.assigned.includes(vid))i.assigned.push(vid);
+  i.alarms=i.alarms||[];if(!i.alarms.some(a=>a.v===vid))i.alarms.push({v:vid,n:v.name,t:Date.now()});
   logEv(`${v.name} alarmiert → ${incName(i)} ${i.title} (${i.label})`,{inc:iid,veh:vid});
   if(v.pin||vehPhones(v).length){S.acks=S.acks||{};S.acks[v.id]={inc:iid,sent:Date.now(),ack:null,t:Date.now()}}
   save();renderAll();notifyVeh(i,v);
@@ -1135,6 +1137,7 @@ function finishInc(iid,usage){
   i.assigned.forEach(id=>{const v=veh(id);if(v){v.status='rueck';v.target=null;v.arrived=false;v.route=null}});
   const parts=[];Object.entries(usage||{}).forEach(([vid,m])=>{const v=veh(vid);Object.entries(m).forEach(([n,q])=>{q=+q||0;if(q>0&&v){v.eq[n]=Math.max(0,qty(v,n)-q);parts.push(`${v.name}: ${q}× ${n}`)}})});
   logEv(`${incName(i)} ${i.title} beendet${parts.length?' · Verbrauch: '+parts.join(', '):''}`,{inc:iid});save();renderAll();
+  if(!XB_FILE&&xbAutoDl())setTimeout(downloadXlsx,300);
 }
 function reopenInc(iid){const i=inc(iid);if(i){i.done=false;i.doneAt=null;i.assigned=[];logEv(`${incName(i)} wieder geöffnet`,{inc:iid});save();renderAll()}}
 function delVeh(id){const v=veh(id);if(!v)return;if(v.target&&inc(v.target))inc(v.target).assigned=inc(v.target).assigned.filter(x=>x!==id);
@@ -1734,6 +1737,140 @@ function cloudDialog(){
   });
 }
 $('#b-cloud').onclick=cloudDialog;
+
+/* ================= Excel-Backup (alle Einsätze als .xlsx, ohne fremde Bibliothek) ================= */
+const XB_OPT='einsatzmgmt-xlsx-auto';
+let XB_FILE=null,XB_SIG='',XB_BUSY=false;
+/* Alarmierungen eines Einsatzes: neu direkt am Einsatz gespeichert, ältere Einsätze aus dem Protokoll */
+function incAlarms(i){
+  const out=[],seen=new Set();
+  (i.alarms||[]).forEach(a=>{if(!seen.has(a.v)){seen.add(a.v);out.push({v:a.v,n:a.n,t:a.t})}});
+  S.log.forEach(l=>{if(l.inc===i.id&&l.veh&&/ alarmiert → /.test(l.text)&&!seen.has(l.veh)){seen.add(l.veh);
+    const v=veh(l.veh);out.push({v:l.veh,n:v?v.name:l.text.split(' alarmiert → ')[0],t:l.t})}});
+  (i.assigned||[]).forEach(id=>{if(!seen.has(id)){seen.add(id);const v=veh(id);out.push({v:id,n:v?v.name:'?',t:null})}});
+  out.forEach(a=>{const v=veh(a.v);if(v)a.n=v.name});
+  return out.sort((a,b)=>(a.t||9e15)-(b.t||9e15));
+}
+function backupRows(){
+  return[...S.incidents].sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)).map(i=>{
+    const al=incAlarms(i),first=al.find(a=>a.t),start=first?first.t:(i.createdAt||null),end=i.done&&i.doneAt?i.doneAt:null;
+    return{i,al,no:i.no||'',title:i.title||'',addr:i.label||'',prio:i.prio||'',created:i.createdAt||null,alarm:start,end,
+      dur:end&&start?Math.max(0,end-start):null,vehs:al.map(a=>a.n).join(', '),status:i.done?'beendet':'läuft',note:i.note||''}});
+}
+/* Excel-Datum (lokale Zeit) */
+const xDate=t=>(t=Math.round(t/1000)*1000,(t-new Date(t).getTimezoneOffset()*60000)/86400000+25569);
+const xEsc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'');
+function xCol(n){let s='';n++;while(n){const m=(n-1)%26;s=String.fromCharCode(65+m)+s;n=Math.floor((n-1)/26)}return s}
+/* cells: {v, k:'s'|'n'|'d'|'h'} – d = Datum/Uhrzeit, h = Dauer */
+function xSheet(head,rows,widths){
+  const st={s:0,n:0,d:2,h:3},r=[];
+  r.push('<row r="1">'+head.map((h,c)=>`<c r="${xCol(c)}1" t="inlineStr" s="1"><is><t>${xEsc(h)}</t></is></c>`).join('')+'</row>');
+  rows.forEach((row,ri)=>{const n=ri+2;
+    r.push(`<row r="${n}">`+row.map((x,c)=>{const ref=xCol(c)+n;if(x.v===null||x.v===undefined||x.v==='')return'';
+      if(x.k==='s')return`<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xEsc(x.v)}</t></is></c>`;
+      const v=x.k==='d'?xDate(x.v):x.k==='h'?Math.round(x.v/60000)/1440:+x.v;return`<c r="${ref}" s="${st[x.k]}"><v>${v}</v></c>`}).join('')+'</row>')});
+  const last=xCol(head.length-1)+(rows.length+1);
+  return'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+    +'<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+    +'<cols>'+widths.map((w,c)=>`<col min="${c+1}" max="${c+1}" width="${w}" customWidth="1"/>`).join('')+'</cols>'
+    +'<sheetData>'+r.join('')+'</sheetData><autoFilter ref="A1:'+last+'"/></worksheet>';
+}
+const XCRC=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c}return t})();
+function xCrc(b){let c=0xFFFFFFFF;for(let i=0;i<b.length;i++)c=XCRC[(c^b[i])&255]^(c>>>8);return(c^0xFFFFFFFF)>>>0}
+/* ZIP ohne Kompression (reicht für Excel) */
+function xZip(files){
+  const enc=new TextEncoder(),parts=[],cen=[];let off=0;
+  const d=new Date(),dt=((d.getHours()<<11)|(d.getMinutes()<<5)|(d.getSeconds()>>1))&0xFFFF,dd=(((d.getFullYear()-1980)<<9)|((d.getMonth()+1)<<5)|d.getDate())&0xFFFF;
+  files.forEach(([name,txt])=>{const nb=enc.encode(name),data=enc.encode(txt),crc=xCrc(data);
+    const h=new DataView(new ArrayBuffer(30));h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);h.setUint16(6,0x0800,true);h.setUint16(8,0,true);
+    h.setUint16(10,dt,true);h.setUint16(12,dd,true);h.setUint32(14,crc,true);h.setUint32(18,data.length,true);h.setUint32(22,data.length,true);h.setUint16(26,nb.length,true);h.setUint16(28,0,true);
+    const c=new DataView(new ArrayBuffer(46));c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);c.setUint16(8,0x0800,true);c.setUint16(10,0,true);
+    c.setUint16(12,dt,true);c.setUint16(14,dd,true);c.setUint32(16,crc,true);c.setUint32(20,data.length,true);c.setUint32(24,data.length,true);c.setUint16(28,nb.length,true);c.setUint32(42,off,true);
+    parts.push(new Uint8Array(h.buffer),nb,data);cen.push(new Uint8Array(c.buffer),nb);off+=30+nb.length+data.length});
+  const cs=cen.reduce((s,b)=>s+b.length,0),e=new DataView(new ArrayBuffer(22));
+  e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,cs,true);e.setUint32(16,off,true);
+  return new Blob([...parts,...cen,new Uint8Array(e.buffer)],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+}
+function buildXlsx(){
+  const R=backupRows(),S_=v=>({v,k:'s'}),D=v=>({v,k:'d'}),H=v=>({v,k:'h'}),N=v=>({v,k:'n'});
+  const s1=xSheet(['Nr.','Stichwort','Adresse','Alarmierung','Ende','Einsatzdauer','Fahrzeug(e)','Status','Priorität','Einsatz angelegt','Bemerkung'],
+    R.map(r=>[r.no?N(r.no):S_(''),S_(r.title),S_(r.addr),D(r.alarm),D(r.end),H(r.dur),S_(r.vehs),S_(r.status),S_(r.prio),D(r.created),S_(r.note)]),
+    [6,28,40,17,17,13,30,10,10,17,40]);
+  const vr=[];R.forEach(r=>r.al.forEach(a=>vr.push([r.no?N(r.no):S_(''),S_(r.title),S_(r.addr),S_(a.n),D(a.t),D(r.end),H(r.end&&a.t?Math.max(0,r.end-a.t):null)])));
+  const s2=xSheet(['Nr.','Stichwort','Adresse','Fahrzeug','Alarmiert um','Einsatzende','Dauer'],vr,[6,28,40,20,17,17,10]);
+  const styles='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+    +'<numFmts count="2"><numFmt numFmtId="164" formatCode="dd.mm.yyyy hh:mm"/><numFmt numFmtId="165" formatCode="[h]:mm"/></numFmts>'
+    +'<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>'
+    +'<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFB3261E"/><bgColor indexed="64"/></patternFill></fill></fills>'
+    +'<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+    +'<cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>'
+    +'<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>'
+    +'<cellStyles count="1"><cellStyle name="Standard" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
+  const X='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  return xZip([
+    ['[Content_Types].xml',X+'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>'],
+    ['_rels/.rels',X+'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'],
+    ['xl/workbook.xml',X+'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Einsätze" sheetId="1" r:id="rId1"/><sheet name="Fahrzeuge je Einsatz" sheetId="2" r:id="rId2"/></sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">\'Einsätze\'!$A$1:$K$'+(R.length+1)+'</definedName><definedName name="_xlnm._FilterDatabase" localSheetId="1" hidden="1">\'Fahrzeuge je Einsatz\'!$A$1:$G$'+(vr.length+1)+'</definedName></definedNames></workbook>'],
+    ['xl/_rels/workbook.xml.rels',X+'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'],
+    ['xl/styles.xml',styles],['xl/worksheets/sheet1.xml',s1],['xl/worksheets/sheet2.xml',s2]]);
+}
+const xbName=()=>'einsatz-backup-'+new Date().toISOString().slice(0,10)+'.xlsx';
+function downloadXlsx(){const a=document.createElement('a');a.href=URL.createObjectURL(buildXlsx());a.download=xbName();document.body.appendChild(a);a.click();a.remove()}
+/* Automatische Sicherung in eine feste Datei (Chrome/Edge am Laptop) */
+const xbCanFile=()=>typeof window.showSaveFilePicker==='function';
+function xbIdb(mode,fn){return new Promise((res,rej)=>{const o=indexedDB.open('einsatzmgmt-backup',1);o.onupgradeneeded=()=>o.result.createObjectStore('h');
+  o.onsuccess=()=>{const tx=o.result.transaction('h',mode),r=fn(tx.objectStore('h'));tx.oncomplete=()=>res(r&&r.result);tx.onerror=()=>rej(tx.error)};o.onerror=()=>rej(o.error)})}
+const xbSig=()=>JSON.stringify(backupRows().map(r=>[r.no,r.title,r.addr,r.alarm,r.end,r.vehs,r.status,r.prio,r.note]));
+async function xbWrite(force){
+  if(!XB_FILE||XB_BUSY)return;const sig=xbSig();if(!force&&sig===XB_SIG)return;XB_BUSY=true;
+  try{if((await XB_FILE.queryPermission({mode:'readwrite'}))!=='granted')throw new Error('perm');
+    const w=await XB_FILE.createWritable();await w.write(buildXlsx());await w.close();XB_SIG=sig;xbBtn('ok')}
+  catch(e){xbBtn('warn')}XB_BUSY=false;
+}
+function xbBtn(state){const b=$('#b-xlsx');if(!b)return;
+  b.textContent=state==='ok'?'📊 Excel ✓':state==='warn'?'📊 Excel ⚠':'📊 Excel';
+  b.title=state==='ok'?'Automatische Sicherung aktiv: '+XB_FILE.name+' ('+tm(Date.now())+')':state==='warn'?'Automatische Sicherung pausiert – klicken zum Fortsetzen':'Excel-Backup aller Einsätze'}
+async function xbChoose(){
+  try{XB_FILE=await window.showSaveFilePicker({suggestedName:'einsatz-backup.xlsx',types:[{description:'Excel',accept:{'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':['.xlsx']}}]});
+    await xbIdb('readwrite',s=>s.put(XB_FILE,'file'));await xbWrite(true);return true}catch(e){return false}
+}
+async function xbResume(){if(!XB_FILE)return false;try{if((await XB_FILE.requestPermission({mode:'readwrite'}))==='granted'){await xbWrite(true);return true}}catch(e){}return false}
+async function xbStop(){XB_FILE=null;XB_SIG='';try{await xbIdb('readwrite',s=>s.delete('file'))}catch(e){}xbBtn('')}
+function xbAutoDl(){try{return localStorage.getItem(XB_OPT)==='1'}catch(e){return false}}
+function xlsxDialog(){
+  const old=document.getElementById('xbbox');if(old){old.remove();return}
+  const box=document.createElement('div');box.id='xbbox';
+  box.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99999;display:flex;align-items:center;justify-content:center;padding:14px';
+  const n=S.incidents.length;
+  let h='<div style="background:#fff;color:#222;border-radius:12px;max-width:560px;width:100%;max-height:92vh;overflow:auto;padding:18px;font:15px system-ui,sans-serif"><h2 style="margin:0 0 8px">📊 Excel-Backup</h2>'
+   +`<p>Alle ${n} Einsätze mit Stichwort, Adresse, Alarmierung, Ende, Fahrzeug(en) und Einsatzdauer. Ein zweites Blatt listet jedes Fahrzeug mit eigener Alarmierungszeit.</p>`
+   +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px"><button class="btn pri" data-xb="dl">Jetzt herunterladen</button></div>';
+  if(xbCanFile()){
+    h+='<h3 style="margin:10px 0 6px;font-size:16px">Automatische Sicherung (Laptop)</h3>';
+    if(XB_FILE)h+=`<p>Aktiv: <b>${esc(XB_FILE.name)}</b>. Die Datei wird bei jeder Änderung an einem Einsatz neu geschrieben (auch bei Änderungen von anderen Geräten über die Cloud).</p>`
+      +'<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" data-xb="resume">Jetzt sichern / fortsetzen</button><button class="btn" data-xb="choose">Andere Datei</button><button class="btn" data-xb="stop">Beenden</button></div>'
+      +'<p class="m" style="font-size:13px;color:#666">Nach dem Neustart des Browsers einmal auf „📊 Excel ⚠“ und „fortsetzen“ klicken, dann läuft sie weiter. Die Datei am besten nicht in Excel offen lassen, sonst kann sie nicht überschrieben werden.</p>';
+    else h+='<p>Einmal eine Datei wählen (z. B. im OneDrive-Ordner), danach schreibt die App sie bei jeder Änderung automatisch neu.</p><button class="btn" data-xb="choose">Datei wählen und starten</button>';
+  }else{
+    h+='<h3 style="margin:10px 0 6px;font-size:16px">Automatisch beim Beenden</h3><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="xb-auto" '+(xbAutoDl()?'checked':'')+'> Bei jedem beendeten Einsatz das Backup automatisch herunterladen</label>'
+      +'<p class="m" style="font-size:13px;color:#666">Eine feste Datei, die laufend überschrieben wird, geht nur in Chrome oder Edge am Laptop/PC.</p>';
+  }
+  h+='<div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn" data-xb="close">Schließen</button></div></div>';
+  box.innerHTML=h;document.body.appendChild(box);
+  box.addEventListener('change',e=>{if(e.target.id==='xb-auto')try{localStorage.setItem(XB_OPT,e.target.checked?'1':'0')}catch(x){}});
+  box.addEventListener('click',async e=>{const b=e.target.closest('[data-xb]');if(!b){if(e.target===box)box.remove();return}
+    const a=b.dataset.xb;
+    if(a==='close')return box.remove();
+    if(a==='dl')return downloadXlsx();
+    if(a==='choose'){if(await xbChoose()){box.remove();xlsxDialog()}return}
+    if(a==='resume'){b.textContent=(await xbResume())?'Gesichert ✓':'Nicht erlaubt';return}
+    if(a==='stop'){await xbStop();box.remove();xlsxDialog()}
+  });
+}
+$('#b-xlsx').onclick=async()=>{if(XB_FILE&&$('#b-xlsx').textContent.includes('⚠')&&await xbResume())return;xlsxDialog()};
+setTimeout(async()=>{if(!xbCanFile()||MODE.driver!==null)return;try{const f=await xbIdb('readonly',s=>s.get('file'));if(f){XB_FILE=f;
+  if((await f.queryPermission({mode:'readwrite'}))==='granted')xbWrite(true);else xbBtn('warn')}}catch(e){}},1500);
+setInterval(()=>{if(XB_FILE)xbWrite(false)},5000);
 
 /* ================= Start ================= */
 (async function boot(){
